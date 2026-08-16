@@ -1,42 +1,49 @@
 import { NextResponse } from "next/server";
 import { query } from "@/lib/db";
+import { getSession } from "@/lib/auth";
 
-async function ensureApplicationsSchema() {
-  await query(`
-    CREATE TABLE IF NOT EXISTS applications (
-      id SERIAL PRIMARY KEY,
-      job_id INTEGER NOT NULL,
-      candidate_name VARCHAR(255) NOT NULL,
-      resume TEXT,
-      title VARCHAR(255) NOT NULL,
-      status VARCHAR(50) DEFAULT 'Applied',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-  await query(`
-    ALTER TABLE applications
-      ADD COLUMN IF NOT EXISTS candidate_name VARCHAR(255) NOT NULL DEFAULT 'Unknown',
-      ADD COLUMN IF NOT EXISTS resume TEXT,
-      ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'Applied'
-  `);
-}
+const VALID_STATUSES = ["Applied", "Pending", "Shortlisted", "Selected", "Hired", "Rejected"];
 
-export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
+export async function PATCH(
+  request: Request,
+  { params }: { params: Promise<{ id: string }> }
+) {
   try {
+    const session = getSession(request);
+    if (!session) {
+      return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
+    }
+
     const { id } = await params;
     const body = await request.json();
     const { status } = body ?? {};
 
-    await ensureApplicationsSchema();
+    if (!VALID_STATUSES.includes(status)) {
+      return NextResponse.json({ message: "Invalid status" }, { status: 400 });
+    }
 
-    const { rows } = await query(
-      "UPDATE applications SET status = $1 WHERE id = $2 RETURNING id, job_id, candidate_name, resume, title, status",
-      [status, id]
+    const appResult = await query(
+      `SELECT a.job_id, j.recruiter_id FROM applications a
+       LEFT JOIN jobs j ON j.id = a.job_id
+       WHERE a.id = $1`,
+      [id]
     );
-
-    if (rows.length === 0) {
+    if (appResult.rows.length === 0) {
       return NextResponse.json({ message: "Application not found" }, { status: 404 });
     }
+    const { recruiter_id } = appResult.rows[0];
+    if (session.role !== "admin" && recruiter_id !== session.userId) {
+      return NextResponse.json(
+        { message: "You can only update applications for your own jobs" },
+        { status: 403 }
+      );
+    }
+
+    const { rows } = await query(
+      `UPDATE applications SET status = $1 WHERE id = $2
+       RETURNING id, job_id, candidate_name, resume, title, status, created_at`,
+      [status, id]
+    );
 
     return NextResponse.json(rows[0]);
   } catch (error) {

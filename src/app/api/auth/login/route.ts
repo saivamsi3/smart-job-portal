@@ -1,27 +1,25 @@
 import { NextResponse } from "next/server";
-import { query } from "@/lib/db";
-import { verifyPassword } from "@/lib/auth";
+import { ensureSchema, query } from "@/lib/db";
+import { signToken, TOKEN_COOKIE, verifyPassword } from "@/lib/auth";
 
 export async function POST(request: Request) {
   try {
-    await query(`
-      CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        name VARCHAR(255) NOT NULL,
-        email VARCHAR(255) UNIQUE NOT NULL,
-        password_hash TEXT NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
+    await ensureSchema();
 
     const body = await request.json();
     const { email, password } = body ?? {};
 
     if (!email || !password) {
-      return NextResponse.json({ message: "Email and password are required" }, { status: 400 });
+      return NextResponse.json(
+        { message: "Email and password are required" },
+        { status: 400 }
+      );
     }
 
-    const result = await query("SELECT id, name, email, password_hash FROM users WHERE email = $1", [email]);
+    const result = await query(
+      "SELECT id, name, email, password_hash, role, status FROM users WHERE email = $1",
+      [email]
+    );
     if (result.rows.length === 0) {
       return NextResponse.json({ message: "Invalid credentials" }, { status: 401 });
     }
@@ -32,7 +30,43 @@ export async function POST(request: Request) {
       return NextResponse.json({ message: "Invalid credentials" }, { status: 401 });
     }
 
-    return NextResponse.json({ user: { id: user.id, name: user.name, email: user.email } });
+    if (user.status === "pending") {
+      return NextResponse.json(
+        { message: "Your recruiter account is awaiting admin approval. Please check back later." },
+        { status: 403 }
+      );
+    }
+    if (user.status === "suspended") {
+      return NextResponse.json(
+        { message: "Your account has been suspended. Contact support for assistance." },
+        { status: 403 }
+      );
+    }
+    if (user.status === "rejected") {
+      return NextResponse.json(
+        { message: "Your recruiter account was not approved." },
+        { status: 403 }
+      );
+    }
+
+    const token = signToken({
+      userId: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+    });
+
+    const response = NextResponse.json({
+      user: { id: user.id, name: user.name, email: user.email, role: user.role, status: user.status },
+      token,
+    });
+    response.cookies.set(TOKEN_COOKIE, token, {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: 60 * 60 * 24 * 7,
+    });
+    return response;
   } catch (error) {
     console.error("Login error", error);
     return NextResponse.json({ message: "Login failed" }, { status: 500 });
